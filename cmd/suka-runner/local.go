@@ -1161,9 +1161,8 @@ func runVerifyReceiptCLI(args []string, stdout, stderr io.Writer) int {
 
 func runWorkerCLI(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || args[0] != "start" {
-		fmt.Fprintln(stderr, "suka-runner worker: only 'start' is proposed; independent CI mode is not enabled")
+		fmt.Fprintln(stderr, "suka-runner worker: only start is supported")
 		return 2
 	}
-	fmt.Fprintln(stderr, "suka-runner worker start: independent CI mode is not enabled; it requires qualified isolated compute, independently controlled credentials and policies, signed attestations and separate approval")
-	return 1
+	return runFixtureWorkerCLI(args[1:], stdout, stderr)
 }
