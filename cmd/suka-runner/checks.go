@@ -217,13 +217,19 @@ func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
 	appID := fs.String("app-id", "", "GitHub App ID (execute mode only)")
 	installationID := fs.String("installation-id", "", "GitHub App installation ID (execute mode only)")
 	keyFile := fs.String("private-key-file", "", "path to GitHub App RSA private key PEM outside the repository (execute mode only)")
-	execute := fs.Bool("execute", false, "actually create the check run (default: dry-run prints the payload)")
+	execute := fs.Bool("execute", false, "live reporting disabled in engineering preview")
+	trustedKey := fs.String("trusted-public-key-file", "", "externally trusted receipt signer (required for execution)")
+	approvedPin := fs.String("approved-profile-digest", "", "externally approved profile digest (required for execution)")
 	if e := fs.Parse(args); e != nil {
 		return 2
 	}
 	if *receiptPath == "" || fs.NArg() != 0 {
 		fmt.Fprintln(stderr, "suka-runner report-checks: --receipt is required")
 		return 2
+	}
+	if *execute && !allowLoopbackReportAPIForTests {
+		fmt.Fprintln(stderr, "suka-runner report-checks: live reporting disabled; independent qualification required")
+		return 1
 	}
 	r, e := verifyLocalReceiptFile(*receiptPath)
 	if e != nil {
@@ -270,6 +276,16 @@ func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "dry-run — no GitHub API request made\n")
 		fmt.Fprintf(stdout, "%s\n", b)
 		return 0
+	}
+	// Only the in-process test harness can enable execution, and then only against a loopback HTTP fixture.
+	if !strings.HasPrefix(base, "http://") || *trustedKey == "" || *approvedPin == "" || *approvedPin != r.ProfileDigest {
+		fmt.Fprintln(stderr, "suka-runner report-checks: execution requires test-only loopback, trusted signer and approved profile digest")
+		return 1
+	}
+	pub, e := loadPublicKeyFile(*trustedKey)
+	if e != nil || verifyAttestationAgainstPublicKey(r, pub) != nil {
+		fmt.Fprintln(stderr, "suka-runner report-checks: receipt signer is not trusted")
+		return 1
 	}
 	if *appID == "" || *installationID == "" || *keyFile == "" {
 		fmt.Fprintln(stderr, "suka-runner report-checks: --app-id, --installation-id and --private-key-file are required with --execute")
