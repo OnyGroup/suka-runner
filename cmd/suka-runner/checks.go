@@ -1,0 +1,268 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+type CheckRunOutput struct {
+	Title   string `json:"title"`
+	Summary string `json:"summary"`
+	Text    string `json:"text"`
+}
+
+type CheckRunPayload struct {
+	Name       string         `json:"name"`
+	HeadSHA    string         `json:"head_sha"`
+	Status     string         `json:"status"`
+	Conclusion string         `json:"conclusion"`
+	ExternalID string         `json:"external_id"`
+	Output     CheckRunOutput `json:"output"`
+}
+
+func buildCheckRunPayload(r LocalReceipt) CheckRunPayload {
+	title := "Local validation passed (developer evidence, not independent CI acceptance)"
+	conclusion := "success"
+	if r.Result != "passed" {
+		title = "Local validation failed (acceptance blocked)"
+		conclusion = "failure"
+	}
+	var text strings.Builder
+	for _, g := range r.Gates {
+		fmt.Fprintf(&text, "%s  %s (%s) exit=%d duration=%dms log=%s\n", strings.ToUpper(g.Status), g.Title, g.ID, g.ExitCode, g.DurationMs, g.LogDigest)
+	}
+	summary := fmt.Sprintf(
+		"Suka Runner executed the repository's approved validation gates locally in a developer worktree. "+
+			"This check is local evidence and is not independent CI acceptance.\nRepository: %s\nProfile: %s\nCommit: %s (dirty=%t)\nResult: %d/%d passed (%s)\nReceipt: %s\nReceipt digest: %s",
+		r.Repository, r.Profile, r.Worktree.Commit, r.Worktree.Dirty, r.Passed, len(r.Gates), r.Result, r.ReceiptID, r.Digest,
+	)
+	return CheckRunPayload{
+		Name:       "suka-runner/local-validation",
+		HeadSHA:    r.Worktree.Commit,
+		Status:     "completed",
+		Conclusion: conclusion,
+		ExternalID: r.ReceiptID,
+		Output: CheckRunOutput{
+			Title:   title,
+			Summary: summary,
+			Text:    text.String(),
+		},
+	}
+}
+
+func base64URL(b []byte) string {
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func appJWT(appID string, key *rsa.PrivateKey, now time.Time) (string, error) {
+	header, e := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	if e != nil {
+		return "", e
+	}
+	claims, e := json.Marshal(map[string]any{
+		"iat": now.Add(-60 * time.Second).Unix(),
+		"exp": now.Add(9 * time.Minute).Unix(),
+		"iss": appID,
+	})
+	if e != nil {
+		return "", e
+	}
+	signing := base64URL(header) + "." + base64URL(claims)
+	sum := sha256.Sum256([]byte(signing))
+	sig, e := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if e != nil {
+		return "", e
+	}
+	return signing + "." + base64URL(sig), nil
+}
+
+func parseRSAPrivateKey(data []byte) (*rsa.PrivateKey, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, errors.New("private key is not valid PEM")
+	}
+	if k, e := x509.ParsePKCS1PrivateKey(block.Bytes); e == nil {
+		return k, nil
+	}
+	k, e := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if e != nil {
+		return nil, errors.New("unsupported private key encoding")
+	}
+	rsaKey, ok := k.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errors.New("private key is not RSA")
+	}
+	return rsaKey, nil
+}
+
+func validateAPIURL(raw string) (string, error) {
+	u, e := url.Parse(raw)
+	if e != nil || u.Scheme == "" || u.Host == "" {
+		return "", errors.New("invalid GitHub API URL")
+	}
+	if u.Scheme == "https" {
+		return strings.TrimRight(raw, "/"), nil
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+			return strings.TrimRight(raw, "/"), nil
+		}
+	}
+	return "", errors.New("GitHub API URL must use HTTPS (loopback HTTP is allowed for tests)")
+}
+
+func githubRequest(ctx context.Context, client *http.Client, method, target, bearer string, body []byte) (*http.Response, error) {
+	req, e := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
+	if e != nil {
+		return nil, e
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "suka-runner/"+runnerVersion)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return client.Do(req)
+}
+
+func mintInstallationToken(ctx context.Context, client *http.Client, apiURL, appID, installationID string, key *rsa.PrivateKey, now time.Time) (string, error) {
+	jwt, e := appJWT(appID, key, now)
+	if e != nil {
+		return "", e
+	}
+	target := strings.TrimRight(apiURL, "/") + "/app/installations/" + url.PathEscape(installationID) + "/access_tokens"
+	resp, e := githubRequest(ctx, client, http.MethodPost, target, jwt, []byte("{}"))
+	if e != nil {
+		return "", errors.New("installation token request failed")
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusCreated {
+		return "", fmt.Errorf("installation token request failed: HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if e = json.Unmarshal(body, &out); e != nil || out.Token == "" {
+		return "", errors.New("installation token response missing token")
+	}
+	return out.Token, nil
+}
+
+func postCheckRun(ctx context.Context, client *http.Client, apiURL, repository, token string, payload CheckRunPayload) error {
+	body, e := json.Marshal(payload)
+	if e != nil {
+		return e
+	}
+	target := strings.TrimRight(apiURL, "/") + "/repos/" + repository + "/check-runs"
+	resp, e := githubRequest(ctx, client, http.MethodPost, target, token, body)
+	if e != nil {
+		return errors.New("check run request failed")
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusCreated {
+		return fmt.Errorf("check run creation failed: HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("report-checks", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	receiptPath := fs.String("receipt", "", "path to a verified local validation receipt")
+	repository := fs.String("repository", "", "GitHub repository owner/name (default: receipt repository)")
+	apiURL := fs.String("api-url", "https://api.github.com", "GitHub API base URL")
+	appID := fs.String("app-id", "", "GitHub App ID (execute mode only)")
+	installationID := fs.String("installation-id", "", "GitHub App installation ID (execute mode only)")
+	keyFile := fs.String("private-key-file", "", "path to GitHub App RSA private key PEM outside the repository (execute mode only)")
+	execute := fs.Bool("execute", false, "actually create the check run (default: dry-run prints the payload)")
+	if e := fs.Parse(args); e != nil {
+		return 2
+	}
+	if *receiptPath == "" || fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "suka-runner report-checks: --receipt is required")
+		return 2
+	}
+	r, e := verifyLocalReceiptFile(*receiptPath)
+	if e != nil {
+		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
+		return 1
+	}
+	repo := *repository
+	if repo == "" {
+		repo = r.Repository
+	}
+	if repo != "" && !repoPattern.MatchString(repo) {
+		fmt.Fprintln(stderr, "suka-runner report-checks: invalid repository")
+		return 1
+	}
+	payload := buildCheckRunPayload(r)
+	if !*execute {
+		b, e := json.MarshalIndent(payload, "", "  ")
+		if e != nil {
+			fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
+			return 1
+		}
+		fmt.Fprintf(stdout, "dry-run — no GitHub API request made\n")
+		fmt.Fprintf(stdout, "%s\n", b)
+		return 0
+	}
+	if repo == "" || !repoPattern.MatchString(repo) {
+		fmt.Fprintln(stderr, "suka-runner report-checks: --repository or a receipt repository is required")
+		return 1
+	}
+	if *appID == "" || *installationID == "" || *keyFile == "" {
+		fmt.Fprintln(stderr, "suka-runner report-checks: --app-id, --installation-id and --private-key-file are required with --execute")
+		return 1
+	}
+	base, e := validateAPIURL(*apiURL)
+	if e != nil {
+		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
+		return 1
+	}
+	keyData, e := os.ReadFile(*keyFile)
+	if e != nil {
+		fmt.Fprintln(stderr, "suka-runner report-checks: cannot read private key file")
+		return 1
+	}
+	key, e := parseRSAPrivateKey(keyData)
+	if e != nil {
+		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
+		return 1
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	token, e := mintInstallationToken(ctx, client, base, *appID, *installationID, key, time.Now())
+	if e != nil {
+		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
+		return 1
+	}
+	if e = postCheckRun(ctx, client, base, repo, token, payload); e != nil {
+		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
+		return 1
+	}
+	fmt.Fprintf(stdout, "check run reported for %s at %s (conclusion=%s, external_id=%s)\n", repo, payload.HeadSHA, payload.Conclusion, payload.ExternalID)
+	fmt.Fprintf(stdout, "note: local execution evidence only — not independent CI acceptance\n")
+	return 0
+}
