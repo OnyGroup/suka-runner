@@ -64,7 +64,7 @@ var scanRules = []scanRule{
 	{ID: "huggingface-token", Pattern: regexp.MustCompile(`\bhf_[A-Za-z0-9]{30,}\b`)},
 	{ID: "sendgrid-api-key", Pattern: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`)},
 	{ID: "resend-api-key", Pattern: regexp.MustCompile(`\bre_[A-Za-z0-9_-]{24,}\b`)},
-	{ID: "database-url-credentials", Pattern: regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:\s/@]+:[A-Za-z0-9._~%!*'()+,;=&-]{8,}@`)},
+	{ID: "database-url-credentials", Pattern: regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:\s/@]+:[A-Za-z0-9._~%!*'()+,;=&-]{8,}@[^/\s]+`)},
 	{ID: "private-key-pem", Pattern: regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\r\n]+(?:[A-Za-z0-9+/=]{16,}[\r\n]+)+-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----`)},
 }
 
@@ -118,6 +118,34 @@ func scanLineColumn(data []byte, offset int) (int, int) {
 	line := 1 + bytes.Count(data[:offset], []byte{'\n'})
 	lastNewline := bytes.LastIndexByte(data[:offset], '\n')
 	return line, offset - lastNewline
+}
+
+var dbURLHostPattern = regexp.MustCompile(`@([^/\s]+)`)
+
+func shouldIgnoreFinding(ruleID string, match []byte) bool {
+	if ruleID != "database-url-credentials" {
+		return false
+	}
+	host := dbURLHostPattern.FindSubmatch(match)
+	if len(host) < 2 {
+		return true
+	}
+	name := strings.ToLower(string(host[1]))
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		name = name[:i]
+	}
+	if !strings.Contains(name, ".") ||
+		strings.HasPrefix(name, "localhost") ||
+		strings.HasPrefix(name, "127.") ||
+		strings.HasPrefix(name, "0.0.0.0") ||
+		strings.Contains(name, "example") ||
+		strings.Contains(name, "xxxxx") ||
+		strings.HasSuffix(name, ".local") ||
+		strings.HasSuffix(name, ".test") ||
+		strings.HasSuffix(name, ".invalid") {
+		return true
+	}
+	return false
 }
 
 func scanWorktree(ctx context.Context, workspace string) (ScanReport, error) {
@@ -182,6 +210,9 @@ func scanWorktree(ctx context.Context, workspace string) (ScanReport, error) {
 		report.FilesScanned++
 		for _, rule := range scanRules {
 			for _, match := range rule.Pattern.FindAllIndex(data, -1) {
+				if shouldIgnoreFinding(rule.ID, data[match[0]:match[1]]) {
+					continue
+				}
 				if len(report.Findings) >= maxScanFindings {
 					report.Truncated = true
 					break

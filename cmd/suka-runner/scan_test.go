@@ -76,7 +76,7 @@ func TestScanDetectsAndRedactsSecrets(t *testing.T) {
 func TestScanDetectsResendAndDatabaseURLSecrets(t *testing.T) {
 	repo, _ := localRepoFixture(t)
 	resendKey := "re_" + strings.Repeat("R", 32)
-	dbURL := "postgres://appuser:" + "SuperSecretPassw0rd" + "@db.example.com:5432/app"
+	dbURL := "postgres://appuser:" + "SuperSecretPassw0rd" + "@db.prod.internal:5432/app"
 	content := "RESEND_API_KEY=" + resendKey + "\nDATABASE_URL=" + dbURL + "\n"
 	if e := os.WriteFile(filepath.Join(repo, "provider.env"), []byte(content), 0600); e != nil {
 		t.Fatal(e)
