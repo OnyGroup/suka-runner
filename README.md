@@ -1,4 +1,4 @@
-# Suka Runner (working name) — 0.6 engineering preview
+# Suka Runner (working name) — 0.7 engineering candidate
 
 A functional open-source Go CI execution controller, not a production-certified
 service or a GitHub Actions replacement. This preview executes operator-defined
@@ -72,9 +72,7 @@ Terminal receipts contain unsigned SHA-256 policy/request/log digests.
 
 ## Scope and restrictions
 
-- Manual and push-labelled requests only; no signed webhook verification or
-  GitHub App authentication yet. The authenticated API operator supplies the
-  event label. No PR execution; no GitHub workflow YAML compatibility.
+- Manual and push-labelled requests through the bearer-protected job API. The optional signed-event intake is a provider-neutral loopback candidate; it does not verify GitHub-native webhooks or enable distributed workers. No PR execution or GitHub workflow YAML compatibility.
 - Only allowed branch heads at fetch time can execute; stale or mismatched
   commits fail. No submodules or private repository auth.
 - No request-supplied commands, credentials, images or execution flags.
@@ -179,3 +177,30 @@ The controller has been tested with simulated registration/acquisition and
 worker lifecycles; no live GitHub App credential or isolated VM has been
 provisioned for this candidate. The hosted CI workflow is an independent
 self-test, not proof of native worker provisioning.
+
+## Signed event intake (v0.7 candidate)
+
+The existing persistent single-controller queue optionally accepts signed
+provider-neutral deliveries at `POST /v1/events`. It is disabled by default
+and requires both the controller bearer token and a separate operator key
+(`--event-key-file`, exactly 32 random bytes, owner-only file). Keep the key
+outside repositories and state directories. Do not expose the listener or
+admit untrusted code. This is not a GitHub webhook endpoint.
+
+The raw JSON body contains schema 1, a globally unique lowercase 32-hex
+delivery ID, an RFC3339 issued_at timestamp, and the existing schema-1 job
+request with event push. X-Suka-Signature is the hexadecimal HMAC-SHA256
+of the UTF-8 domain prefix "suka-event-v1" followed by a NUL byte and the
+exact raw body. Deliveries older than five minutes or over 30 seconds in
+the future are refused. The existing policy validates the repository, ref
+and profile; the persistent queue deduplicates the delivery ID and rejects
+conflicting deliveries. The manual API reserves the event: key namespace.
+
+This is a local engineering candidate verified with synthetic Git fixtures.
+No external provider, independent worker, remote scheduler, or production
+activation is included. Real worker registration, job leases, provider
+authentication and independently qualified isolation remain gated.
+
+Live GitHub Checks reporting is technically disabled. Mock-only tests
+require a trusted external fixture public key and approved profile digest.
+Authentication of a signed failure receipt does not make it acceptable.
