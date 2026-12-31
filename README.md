@@ -101,7 +101,7 @@ Terminal receipts contain unsigned SHA-256 policy/request/log digests.
 Apache-2.0 (approved for this standalone public project). No private organization source is included.
 
 
-## Local worktree validation (v0.4)
+## Local worktree validation and baseline scanning (v0.5)
 
 `suka-runner validate` runs a repository's existing approved validation gates
 directly against a local Git worktree, including uncommitted changes, without
@@ -116,12 +116,20 @@ suka-runner verify-receipt --receipt /path/to/receipt.json
 suka-runner report-checks --receipt /path/to/receipt.json   # dry-run payload
 ```
 
-Local execution is developer evidence, **not independent CI acceptance**, and
-the receipt records `independent_ci: false`. Repository profiles and
-credentials stay outside this public repository. See
-[docs/local-worktree.md](docs/local-worktree.md) for the profile schema,
-discovery order, receipt fields, environment filtering, and the optional
-GitHub App Checks API reporter.
+Profiles can also declare the additive built-in `secret-scan` gate, or the
+scanner can be run directly:
+
+```sh
+suka-runner scan --workspace .
+```
+
+Local execution and baseline scanning are developer evidence, **not
+independent CI or security acceptance**, and the receipt records
+`independent_ci: false`. Repository profiles and credentials stay outside
+this public repository. See [docs/local-worktree.md](docs/local-worktree.md)
+for the profile schema, discovery order, receipt fields, environment
+filtering, baseline scan rules, and the optional GitHub App Checks API
+reporter.
 
 ## Native GitHub runner integration (v0.3 candidate)
 

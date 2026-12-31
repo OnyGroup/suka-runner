@@ -1,4 +1,4 @@
-# Local worktree validation (v0.4)
+# Local worktree validation and baseline scanning (v0.5)
 
 `suka-runner validate` executes a repository's approved validation gates against
 an existing local Git worktree, including uncommitted changes, without using
@@ -80,6 +80,10 @@ Gate properties:
 - `command` — argv array only; no shell interpolation is added by the runner.
   Commands must be the repository's existing approved validation commands.
   The runner does not define, replace, or weaken those commands.
+- `builtin` — the only supported value is `secret-scan`, which runs the
+  runner's portable baseline secret scan against the whole worktree. A gate
+  must declare exactly one of `command` or `builtin`. Built-in gates do not
+  accept `workdir` or `allow_env`.
 - `workdir` — optional relative directory inside the worktree.
 - `timeout_seconds` — optional per-gate timeout (maximum 14400). Defaults to
   the profile timeout, then 3600.
@@ -158,3 +162,41 @@ independent CI acceptance.
 - Not a sandbox or isolation boundary; do not run untrusted code or place it on
   the shared Contabo application server.
 - No automatic PR merges, deployments, or production activation.
+
+## Portable baseline secret scan (v0.5)
+
+The runner includes a dependency-free baseline secret scanner that works
+without GitHub Actions, external scanners, or network access. It is available
+as a built-in validation gate:
+
+```json
+{
+  "id": "baseline-secret-scan",
+  "title": "Baseline secret scan",
+  "builtin": "secret-scan",
+  "timeout_seconds": 300
+}
+```
+
+or directly:
+
+```sh
+suka-runner scan --workspace . [--format text|json]
+```
+
+The scan uses Git's tracked file list plus non-ignored untracked files, so it
+covers uncommitted work while respecting `.gitignore`. It skips symlinks,
+binaries, and files larger than 2 MiB. Findings are bounded to 200 entries and
+cover high-confidence token formats (cloud, source-control, payment,
+messaging, package, model-provider, and complete PEM private-key blocks).
+
+Output never includes the matched secret: findings report only the rule,
+repository-relative path, line, and column, followed by `(secret redacted)`.
+The command exits `0` only when no findings remain; a built-in gate finding
+fails the validation receipt and blocks acceptance through the same path as a
+failing command gate.
+
+The baseline scanner is **not** a security assessment, penetration test, or a
+substitute for independent review and credential rotation. It is local
+developer evidence only and does not replace the independent CI acceptance and
+release authorities described elsewhere in this document.

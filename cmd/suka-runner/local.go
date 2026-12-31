@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	runnerVersion      = "0.4.0"
+	runnerVersion      = "0.5.0"
 	localReceiptSchema = 1
 	defaultGateLimit   = 3600
 	maxGateTimeout     = 14400
@@ -42,6 +42,7 @@ type LocalGate struct {
 	ID             string   `json:"id"`
 	Title          string   `json:"title"`
 	Command        []string `json:"command"`
+	Builtin        string   `json:"builtin,omitempty"`
 	Workdir        string   `json:"workdir,omitempty"`
 	TimeoutSeconds int      `json:"timeout_seconds,omitempty"`
 	AllowEnv       []string `json:"allow_env,omitempty"`
@@ -73,6 +74,7 @@ type GateResult struct {
 	ID           string    `json:"id"`
 	Title        string    `json:"title"`
 	Command      []string  `json:"command"`
+	Builtin      string    `json:"builtin,omitempty"`
 	Status       string    `json:"status"`
 	ExitCode     int       `json:"exit_code"`
 	Error        string    `json:"error,omitempty"`
@@ -140,30 +142,44 @@ func validateLocalProfileFile(f LocalProfileFile) error {
 				return errors.New("invalid gate identity")
 			}
 			seen[g.ID] = true
-			if len(g.Command) == 0 || len(g.Command) > 64 || g.Command[0] == "" {
-				return errors.New("invalid gate command")
+			hasCommand := len(g.Command) > 0
+			hasBuiltin := g.Builtin != ""
+			if hasCommand == hasBuiltin {
+				return errors.New("gate must declare exactly one of command or builtin")
 			}
-			for _, arg := range g.Command {
-				if strings.ContainsRune(arg, 0) || len(arg) > 16384 {
-					return errors.New("invalid gate command argument")
+			if hasBuiltin {
+				if g.Builtin != "secret-scan" {
+					return errors.New("unsupported builtin gate")
+				}
+				if g.Workdir != "" || len(g.AllowEnv) > 0 {
+					return errors.New("builtin gate does not accept workdir or allow_env")
+				}
+			} else {
+				if len(g.Command) > 64 || g.Command[0] == "" {
+					return errors.New("invalid gate command")
+				}
+				for _, arg := range g.Command {
+					if strings.ContainsRune(arg, 0) || len(arg) > 16384 {
+						return errors.New("invalid gate command argument")
+					}
+				}
+				if g.Workdir != "" {
+					if filepath.IsAbs(g.Workdir) {
+						return errors.New("gate workdir must be relative")
+					}
+					clean := filepath.Clean(g.Workdir)
+					if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+						return errors.New("gate workdir escapes workspace")
+					}
+				}
+				for _, n := range g.AllowEnv {
+					if !envNamePattern.MatchString(n) {
+						return errors.New("invalid allow_env name")
+					}
 				}
 			}
 			if g.TimeoutSeconds < 0 || g.TimeoutSeconds > maxGateTimeout {
 				return errors.New("invalid gate timeout")
-			}
-			if g.Workdir != "" {
-				if filepath.IsAbs(g.Workdir) {
-					return errors.New("gate workdir must be relative")
-				}
-				clean := filepath.Clean(g.Workdir)
-				if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-					return errors.New("gate workdir escapes workspace")
-				}
-			}
-			for _, n := range g.AllowEnv {
-				if !envNamePattern.MatchString(n) {
-					return errors.New("invalid allow_env name")
-				}
 			}
 		}
 	}
@@ -396,6 +412,7 @@ func executeGate(parent context.Context, root string, gate LocalGate, timeout ti
 		ID:        gate.ID,
 		Title:     gate.Title,
 		Command:   gate.Command,
+		Builtin:   gate.Builtin,
 		Status:    "failed",
 		ExitCode:  -1,
 		StartedAt: time.Now().UTC(),
@@ -408,12 +425,17 @@ func executeGate(parent context.Context, root string, gate LocalGate, timeout ti
 		return res
 	}
 	w := &gateLog{f: f, limit: maxGateLog}
-	dir := root
-	if gate.Workdir != "" {
-		dir = filepath.Join(root, gate.Workdir)
-	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
-	err := command(ctx, dir, env, w, gate.Command...)
+	var err error
+	if gate.Builtin != "" {
+		err = runBuiltinGate(ctx, root, gate.Builtin, w)
+	} else {
+		dir := root
+		if gate.Workdir != "" {
+			dir = filepath.Join(root, gate.Workdir)
+		}
+		err = command(ctx, dir, env, w, gate.Command...)
+	}
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 	cancelled := errors.Is(ctx.Err(), context.Canceled)
 	cancel()
@@ -432,6 +454,12 @@ func executeGate(parent context.Context, root string, gate LocalGate, timeout ti
 			res.Error = fmt.Sprintf("gate exited with status %d", res.ExitCode)
 		} else if errors.Is(err, exec.ErrNotFound) {
 			res.Error = "gate executable not found"
+		} else if errors.Is(err, errScanFindings) {
+			res.ExitCode = 1
+			res.Error = errScanFindings.Error()
+		} else if gate.Builtin != "" {
+			res.ExitCode = 1
+			res.Error = "baseline security scan failed"
 		} else {
 			res.Error = "gate could not be executed"
 		}

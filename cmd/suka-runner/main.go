@@ -781,6 +781,8 @@ func main() {
 			os.Exit(runVerifyReceiptCLI(os.Args[2:], os.Stdout, os.Stderr))
 		case "report-checks":
 			os.Exit(runReportChecksCLI(os.Args[2:], os.Stdout, os.Stderr))
+		case "scan":
+			os.Exit(runScanCLI(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	if e := run(); e != nil {
