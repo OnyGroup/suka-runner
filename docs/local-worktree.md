@@ -80,7 +80,7 @@ build commands were independent or uncompromised.
 
 ### `independent-ci` (not enabled)
 
-`--mode independent-ci` and `suka-runner worker start` fail closed. Independent
+`--mode independent-ci` and `suka-runner worker start` without explicit fixture-only mode fail closed. The [leased fixture worker candidate](leased-workers.md) is not independent CI. Independent
 CI requires automatically provisioned isolated workers, independently
 controlled credentials and policies, signed attestations verified by an
 independent authority, and separate approval. No such worker pool is enabled
