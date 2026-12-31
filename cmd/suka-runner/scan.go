@@ -63,6 +63,8 @@ var scanRules = []scanRule{
 	{ID: "npm-token", Pattern: regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
 	{ID: "huggingface-token", Pattern: regexp.MustCompile(`\bhf_[A-Za-z0-9]{30,}\b`)},
 	{ID: "sendgrid-api-key", Pattern: regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`)},
+	{ID: "resend-api-key", Pattern: regexp.MustCompile(`\bre_[A-Za-z0-9_-]{24,}\b`)},
+	{ID: "database-url-credentials", Pattern: regexp.MustCompile(`\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?)://[^:\s/@]+:[A-Za-z0-9._~%!*'()+,;=&-]{8,}@`)},
 	{ID: "private-key-pem", Pattern: regexp.MustCompile(`(?s)-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----[\r\n]+(?:[A-Za-z0-9+/=]{16,}[\r\n]+)+-----END (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----`)},
 }
 

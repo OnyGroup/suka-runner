@@ -73,6 +73,48 @@ func TestScanDetectsAndRedactsSecrets(t *testing.T) {
 	}
 }
 
+func TestScanDetectsResendAndDatabaseURLSecrets(t *testing.T) {
+	repo, _ := localRepoFixture(t)
+	resendKey := "re_" + strings.Repeat("R", 32)
+	dbURL := "postgres://appuser:" + "SuperSecretPassw0rd" + "@db.example.com:5432/app"
+	content := "RESEND_API_KEY=" + resendKey + "\nDATABASE_URL=" + dbURL + "\n"
+	if e := os.WriteFile(filepath.Join(repo, "provider.env"), []byte(content), 0600); e != nil {
+		t.Fatal(e)
+	}
+	report, e := scanWorktree(context.Background(), repo)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if report.Result != "failed" || len(report.Findings) != 2 {
+		t.Fatalf("unexpected scan report: %+v", report)
+	}
+	rules := map[string]bool{}
+	for _, f := range report.Findings {
+		if f.Path != "provider.env" {
+			t.Fatalf("unexpected finding path: %+v", f)
+		}
+		rules[f.Rule] = true
+	}
+	for _, rule := range []string{"resend-api-key", "database-url-credentials"} {
+		if !rules[rule] {
+			t.Fatalf("rule %s not detected: %+v", rule, report.Findings)
+		}
+	}
+	var text bytes.Buffer
+	writeScanText(&text, report)
+	var js bytes.Buffer
+	if e := writeScanJSON(&js, report); e != nil {
+		t.Fatal(e)
+	}
+	for _, out := range []string{text.String(), js.String()} {
+		for _, sample := range []string{resendKey, "SuperSecretPassw0rd"} {
+			if strings.Contains(out, sample) {
+				t.Fatalf("scan output leaked secret material %q: %s", sample, out)
+			}
+		}
+	}
+}
+
 func TestScanPassesBarePemHeadersAndBinary(t *testing.T) {
 	repo, _ := localRepoFixture(t)
 	if e := os.WriteFile(filepath.Join(repo, "fixture.ts"), []byte(`expect(key).toContain("-----BEGIN PRIVATE KEY-----");`), 0600); e != nil {

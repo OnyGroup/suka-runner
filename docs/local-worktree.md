@@ -337,9 +337,9 @@ Coverage and exclusions:
   only if Git lists them and they are not ignored.
 - Skips symlinks, binaries, and files larger than 2 MiB.
 - Findings are bounded to 200 entries and cover high-confidence token formats
-  (cloud, source-control, payment, messaging, package, model-provider, and
-  complete PEM private-key blocks). It can miss other secret formats and can
-  produce false positives.
+  (cloud, source-control, payment, messaging, package, model-provider, Resend
+  API keys, credentials embedded in database URLs, and complete PEM private-key
+  blocks). It can miss other secret formats and can produce false positives.
 - Output never includes the matched secret: findings report only the rule,
   repository-relative path, line, and column, followed by `(secret redacted)`.
   The command exits `0` only when no findings remain; a built-in gate finding
