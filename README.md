@@ -1,4 +1,4 @@
-# Suka Runner (working name) — 0.7 engineering candidate
+# Suka Runner (working name) — 0.8 engineering candidate
 
 A functional open-source Go CI execution controller, not a production-certified
 service or a GitHub Actions replacement. This preview executes operator-defined
@@ -84,7 +84,7 @@ Terminal receipts contain unsigned SHA-256 policy/request/log digests.
 - Trusted-local mode executes authorized commands on the host, so use it
   only for controlled fixtures and explicitly trusted developer repositories.
   Environment filtering is not isolation; code can access host files.
-- No privilege-separated broker, distributed workers, signed receipts, artifact
+- No privilege-separated broker, remotely deployed distributed workers, signed controller receipts, artifact
   registry, SBOM, audit immutability, release approvals, production deployment,
   external vulnerability scan, or tenant protection.
 - Single controller, local state; 10,000 lifetime job records max. No HA, retention
@@ -123,7 +123,7 @@ suka-runner verify-receipt --receipt /path/to/receipt.json \
 suka-runner report-checks --receipt /path/to/receipt.json   # dry-run payload
 ```
 
-`independent-ci` and `suka-runner worker start` fail closed until qualified
+`independent-ci` and `suka-runner worker start` (without explicit fixture-only mode) fail closed until qualified
 isolated workers, independent credentials/policies, and separate approval
 exist. Unsigned SHA-256 receipt digests detect mismatch but are not
 tamper-proof; governed receipts use Ed25519 attestations whose trust depends on
@@ -204,3 +204,10 @@ authentication and independently qualified isolation remain gated.
 Live GitHub Checks reporting is technically disabled. Mock-only tests
 require a trusted external fixture public key and approved profile digest.
 Authentication of a signed failure receipt does not make it acceptable.
+
+## Leased worker protocol (v0.8 candidate)
+
+An explicitly enabled loopback-only fixture controller supports worker registration,
+eligible FIFO claims, heartbeat leases, and completion fencing. See
+[leased fixture workers](docs/leased-workers.md) for the reproducible two-process
+smoke and limits. This is worker-reported local evidence, not independent CI.
