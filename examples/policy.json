@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "repositories": {
+    "example-org/example-repo": {
+      "url": "https://github.com/example-org/example-repo.git",
+      "refs": ["refs/heads/main"]
+    }
+  },
+  "profiles": {
+    "unit-test": {
+      "image": "registry.example.invalid/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "command": ["go", "test", "./..."],
+      "timeout_seconds": 300
+    }
+  }
+}
