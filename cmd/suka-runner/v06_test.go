@@ -264,3 +264,33 @@ func TestProfileDigestCLI(t *testing.T) {
 		t.Fatalf("profile-digest mismatch: got %q want %q", stdout.String(), want)
 	}
 }
+
+func TestLiveChecksExecutionDisabled(t *testing.T) {
+	var out, errOut bytes.Buffer
+	if code := runReportChecksCLI([]string{"--receipt", "unused.json", "--execute"}, &out, &errOut); code == 0 || !strings.Contains(errOut.String(), "live reporting disabled") {
+		t.Fatalf("live execution not fenced: %d %s", code, errOut.String())
+	}
+}
+
+func TestGovernedFailureReceiptAuthenticButNotAccepted(t *testing.T) {
+	repo, _ := localRepoFixture(t)
+	p := passingProfile()
+	profile := p.Profiles["review"]
+	profile.Gates[0].Command = []string{"sh", "-c", "printf changed > marker.txt"}
+	p.Profiles["review"] = profile
+	path := writeLocalProfile(t, p)
+	dir := t.TempDir()
+	key, _, pub := writeTestSigningKey(t)
+	r := validateGovernedFixture(t, repo, path, dir, key)
+	if r.Result != "failed" || r.WorktreeIntegrity != "changed" {
+		t.Fatalf("expected recorded integrity failure: %+v", r)
+	}
+	verified, e := verifyLocalReceiptFileWithPublicKey(receiptPathIn(t, dir), pub)
+	if e != nil || verified.Result != "failed" {
+		t.Fatalf("failure evidence unverifiable: %v", e)
+	}
+	var out, errOut bytes.Buffer
+	if code := runReportChecksCLI([]string{"--receipt", receiptPathIn(t, dir)}, &out, &errOut); code == 0 {
+		t.Fatal("changed receipt accepted for reporting")
+	}
+}
