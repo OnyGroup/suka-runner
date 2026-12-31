@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "repository": "OnyGroup/example",
+  "profiles": {
+    "review": {
+      "description": "Example pre-PR validation profile; replace commands with the repository's approved gates.",
+      "timeout_seconds": 3600,
+      "gates": [
+        {
+          "id": "unit",
+          "title": "Unit tests",
+          "command": ["sh", "-c", "echo example-gate-passed"],
+          "timeout_seconds": 60
+        }
+      ]
+    }
+  }
+}

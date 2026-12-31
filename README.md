@@ -1,4 +1,4 @@
-# Suka Runner (working name) — 0.3 engineering preview
+# Suka Runner (working name) — 0.6 engineering preview
 
 A functional open-source Go CI execution controller, not a production-certified
 service or a GitHub Actions replacement. This preview executes operator-defined
@@ -100,6 +100,71 @@ Terminal receipts contain unsigned SHA-256 policy/request/log digests.
 
 Apache-2.0 (approved for this standalone public project). No private organization source is included.
 
+
+## Local worktree validation, governed mode, and baseline scanning (v0.6)
+
+`suka-runner validate` runs a repository's existing approved validation gates
+against a local Git worktree without GitHub Actions. It supports explicit
+`development` and `governed` modes, produces commit-bound JSON receipts with
+per-gate logs and digests, and exits non-zero whenever validation fails.
+
+```sh
+# Developer evidence (dirty worktrees allowed; unsigned by default).
+suka-runner validate --mode development --workspace . --profile review \
+  --profile-file /path/outside/repo/profile.json --agent qoder
+
+# Governed local evidence (clean commit, pinned profile, signed receipt).
+suka-runner validate --mode governed --workspace . --profile review \
+  --profile-file /path/outside/repo/profile.json \
+  --profile-digest sha256:<approved digest> \
+  --signing-key-file /path/outside/repo/receipt-signing.pem \
+  --receipt-dir /path/outside/repo/suka-receipts --agent qoder
+
+suka-runner verify-receipt --receipt /path/to/receipt.json \
+  [--public-key-file /path/to/receipt-signing.pub.pem]
+suka-runner report-checks --receipt /path/to/receipt.json   # dry-run payload
+```
+
+`independent-ci` and `suka-runner worker start` fail closed until qualified
+isolated workers, independent credentials/policies, and separate approval
+exist. Unsigned SHA-256 receipt digests detect mismatch but are not
+tamper-proof; governed receipts use Ed25519 attestations whose trust depends on
+protecting the signing key and verifying with a trusted public key.
+Profiles and receipt directories must resolve outside the validated worktree;
+receipt directories cannot be group/other writable. Gates run with a
+default-deny environment, and source integrity is checked before and after
+execution using commit/tree/status/diff/untracked-content digests. Any changed
+or unverified worktree fails the receipt, but this is snapshot comparison, not
+a filesystem sandbox and does not cover ignored files.
+
+Profiles can declare the additive built-in `secret-scan` gate, or the scanner
+can be run directly:
+
+```sh
+suka-runner scan --workspace .
+suka-runner findings normalize --adapter softguard --input findings.json
+```
+
+The baseline scanner covers tracked and non-ignored untracked files, skips
+ignored files, symlinks, binaries and files over 2 MiB, has no Git-history
+coverage, and reports only redacted locations. Gate logs are bounded, stored
+`0600`, and receive best-effort common-pattern redaction, but arbitrary build
+commands can still emit sensitive information. The `findings normalize`
+interface provides vendor-neutral normalization for external findings including
+Cyber Guard Africa's SoftGuard; it performs no network requests, has no live
+provider credentials, and does not activate the integration.
+
+Local validation and scanning are developer/governed local evidence, **not
+independent CI or security acceptance**, and receipts record
+`independent_ci: false`. GitHub Checks reporting accepts only governed receipts
+from clean, unchanged, repository-bound worktrees, trusts only
+`https://api.github.com`, refuses redirects, and requires the GitHub App
+private key outside the worktree with private permissions. Live reporting
+remains disabled until independently accepted. See
+[docs/local-worktree.md](docs/local-worktree.md) for the profile schema,
+discovery order, modes, source integrity scope and limits, receipt fields,
+signing and legacy receipt treatment, environment filtering, baseline scan
+exclusions, and external findings interface.
 
 ## Native GitHub runner integration (v0.3 candidate)
 
