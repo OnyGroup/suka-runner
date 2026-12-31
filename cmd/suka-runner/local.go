@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -16,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,19 +26,24 @@ import (
 )
 
 const (
-	runnerVersion      = "0.5.0"
+	runnerVersion      = "0.6.0"
 	localReceiptSchema = 1
 	defaultGateLimit   = 3600
 	maxGateTimeout     = 14400
 	maxGateLog         = 4 << 20
+
+	modeDevelopment   = "development"
+	modeGoverned      = "governed"
+	modeIndependentCI = "independent-ci"
 )
 
 var (
-	gateIDPattern     = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
-	envNamePattern    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	githubRemotePat   = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$`)
-	sshGithubRemote   = regexp.MustCompile(`^git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$`)
-	sensitiveEnvValue = regexp.MustCompile(`(?i)(token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|access[_-]?key|session[_-]?key|^aws_|^github_|^gh_|^git_)`)
+	gateIDPattern        = regexp.MustCompile(`^[a-z][a-z0-9-]{0,63}$`)
+	envNamePattern       = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	githubRemotePat      = regexp.MustCompile(`^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$`)
+	sshGithubRemote      = regexp.MustCompile(`^git@github\.com:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?$`)
+	profileDigestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+	sensitiveEnvValue    = regexp.MustCompile(`(?i)(token|secret|password|passwd|credential|api[_-]?key|private[_-]?key|access[_-]?key|session[_-]?key|signing[_-]?key|encryption[_-]?key|(^|_)dsn($|_)|(^|_)database_url($|_)|(^|_)connection_string($|_)|^aws_|^github_|^gh_|^git_)`)
 )
 
 type LocalGate struct {
@@ -61,65 +69,75 @@ type LocalProfileFile struct {
 }
 
 type WorktreeReceipt struct {
-	Path           string `json:"path"`
-	Branch         string `json:"branch"`
-	Commit         string `json:"commit"`
-	Dirty          bool   `json:"dirty"`
-	StatusDigest   string `json:"status_digest"`
-	DiffDigest     string `json:"diff_digest"`
-	WorktreeDigest string `json:"worktree_digest"`
+	Path            string `json:"path"`
+	Branch          string `json:"branch"`
+	Commit          string `json:"commit"`
+	Tree            string `json:"tree,omitempty"`
+	Dirty           bool   `json:"dirty"`
+	StatusDigest    string `json:"status_digest"`
+	DiffDigest      string `json:"diff_digest"`
+	UntrackedDigest string `json:"untracked_digest,omitempty"`
+	WorktreeDigest  string `json:"worktree_digest"`
 }
 
 type GateResult struct {
-	ID           string    `json:"id"`
-	Title        string    `json:"title"`
-	Command      []string  `json:"command"`
-	Builtin      string    `json:"builtin,omitempty"`
-	Status       string    `json:"status"`
-	ExitCode     int       `json:"exit_code"`
-	Error        string    `json:"error,omitempty"`
-	StartedAt    time.Time `json:"started_at"`
-	FinishedAt   time.Time `json:"finished_at"`
-	DurationMs   int64     `json:"duration_ms"`
-	LogFile      string    `json:"log_file"`
-	LogDigest    string    `json:"log_digest"`
-	LogBytes     int       `json:"log_bytes"`
-	LogTruncated bool      `json:"log_truncated"`
+	ID            string    `json:"id"`
+	Title         string    `json:"title"`
+	Command       []string  `json:"command"`
+	Builtin       string    `json:"builtin,omitempty"`
+	Status        string    `json:"status"`
+	ExitCode      int       `json:"exit_code"`
+	Error         string    `json:"error,omitempty"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+	DurationMs    int64     `json:"duration_ms"`
+	LogFile       string    `json:"log_file"`
+	LogDigest     string    `json:"log_digest"`
+	LogBytes      int       `json:"log_bytes"`
+	LogTruncated  bool      `json:"log_truncated"`
+	LogRedactions int       `json:"log_redactions,omitempty"`
 }
 
 type LocalReceipt struct {
-	Schema            int               `json:"schema"`
-	ReceiptID         string            `json:"receipt_id"`
-	CreatedAt         time.Time         `json:"created_at"`
-	RunnerVersion     string            `json:"runner_version"`
-	ExecutionMode     string            `json:"execution_mode"`
-	Authority         string            `json:"authority"`
-	IndependentCI     bool              `json:"independent_ci"`
-	Repository        string            `json:"repository,omitempty"`
-	RepositoryMatched bool              `json:"repository_matched"`
-	Agent             string            `json:"agent"`
-	Profile           string            `json:"profile"`
-	ProfileDigest     string            `json:"profile_digest"`
-	Worktree          WorktreeReceipt   `json:"worktree"`
-	Environment       map[string]string `json:"environment"`
-	Gates             []GateResult      `json:"gates"`
-	Result            string            `json:"result"`
-	Passed            int               `json:"passed"`
-	Failed            int               `json:"failed"`
-	DurationMs        int64             `json:"duration_ms"`
-	Failure           string            `json:"failure,omitempty"`
-	Digest            string            `json:"digest"`
+	Schema            int                 `json:"schema"`
+	ReceiptID         string              `json:"receipt_id"`
+	CreatedAt         time.Time           `json:"created_at"`
+	RunnerVersion     string              `json:"runner_version"`
+	Mode              string              `json:"mode,omitempty"`
+	ExecutionMode     string              `json:"execution_mode"`
+	Authority         string              `json:"authority"`
+	IndependentCI     bool                `json:"independent_ci"`
+	Repository        string              `json:"repository,omitempty"`
+	RepositoryMatched bool                `json:"repository_matched"`
+	Agent             string              `json:"agent"`
+	Profile           string              `json:"profile"`
+	ProfileDigest     string              `json:"profile_digest"`
+	ProfilePinned     bool                `json:"profile_pinned,omitempty"`
+	Worktree          WorktreeReceipt     `json:"worktree"`
+	WorktreeIntegrity string              `json:"worktree_integrity,omitempty"`
+	Environment       map[string]string   `json:"environment"`
+	Gates             []GateResult        `json:"gates"`
+	Result            string              `json:"result"`
+	Passed            int                 `json:"passed"`
+	Failed            int                 `json:"failed"`
+	DurationMs        int64               `json:"duration_ms"`
+	Failure           string              `json:"failure,omitempty"`
+	Digest            string              `json:"digest"`
+	Attestation       *ReceiptAttestation `json:"attestation,omitempty"`
 }
 
 type ValidateOptions struct {
-	Workspace    string
-	ProfileName  string
-	ProfileFile  string
-	Agent        string
-	ReceiptDir   string
-	RequireClean bool
-	Out          io.Writer
-	Env          []string
+	Workspace      string
+	Mode           string
+	ProfileName    string
+	ProfileFile    string
+	ProfileDigest  string
+	SigningKeyFile string
+	Agent          string
+	ReceiptDir     string
+	RequireClean   bool
+	Out            io.Writer
+	Env            []string
 }
 
 func validateLocalProfileFile(f LocalProfileFile) error {
@@ -175,6 +193,9 @@ func validateLocalProfileFile(f LocalProfileFile) error {
 				for _, n := range g.AllowEnv {
 					if !envNamePattern.MatchString(n) {
 						return errors.New("invalid allow_env name")
+					}
+					if isSensitiveEnv(n) {
+						return errors.New("allow_env must not include credential environment variables")
 					}
 				}
 			}
@@ -301,30 +322,158 @@ func inspectWorktree(ctx context.Context, workspace string) (WorktreeReceipt, st
 	if e != nil {
 		return WorktreeReceipt{}, "", e
 	}
+	tree, e := gitOutput(ctx, root, "rev-parse", "--verify", "HEAD^{tree}")
+	if e != nil || !shaPattern.MatchString(tree) {
+		return WorktreeReceipt{}, "", errors.New("worktree has no resolvable HEAD tree")
+	}
+	untrackedDigest, e := untrackedWorktreeDigest(ctx, root)
+	if e != nil {
+		return WorktreeReceipt{}, "", e
+	}
 	statusDigest := sha256Hex([]byte(status))
 	diffDigest := sha256Hex([]byte(diff))
-	wtDigest := sha256Hex([]byte(commit + "\n" + diffDigest + "\n" + statusDigest))
+	wtDigest := sha256Hex([]byte(commit + "\n" + tree + "\n" + diffDigest + "\n" + statusDigest + "\n" + untrackedDigest))
 	remote, _ := gitOutput(ctx, root, "remote", "get-url", "origin")
 	repo := sanitizeRepository(remote)
 	return WorktreeReceipt{
-		Path:           root,
-		Branch:         branch,
-		Commit:         commit,
-		Dirty:          status != "",
-		StatusDigest:   statusDigest,
-		DiffDigest:     diffDigest,
-		WorktreeDigest: wtDigest,
+		Path:            root,
+		Branch:          branch,
+		Commit:          commit,
+		Tree:            tree,
+		Dirty:           status != "",
+		StatusDigest:    statusDigest,
+		DiffDigest:      diffDigest,
+		UntrackedDigest: untrackedDigest,
+		WorktreeDigest:  wtDigest,
 	}, repo, nil
+}
+
+func gitUntrackedFiles(ctx context.Context, root string) ([]string, error) {
+	args := []string{"-C", root, "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "-c", "protocol.file.allow=never", "ls-files", "-z", "--others", "--exclude-standard"}
+	c := exec.CommandContext(ctx, "git", args...)
+	c.Env = gitLocalEnv()
+	var out, errb bytes.Buffer
+	c.Stdout = &out
+	c.Stderr = &errb
+	if e := c.Run(); e != nil {
+		msg := strings.TrimSpace(errb.String())
+		if msg != "" {
+			return nil, fmt.Errorf("git ls-files: %s", msg)
+		}
+		return nil, e
+	}
+	seen := map[string]bool{}
+	files := make([]string, 0)
+	for _, b := range bytes.Split(out.Bytes(), []byte{0}) {
+		if len(b) == 0 {
+			continue
+		}
+		name := string(b)
+		if filepath.IsAbs(name) {
+			return nil, errors.New("git returned an absolute untracked path")
+		}
+		clean := filepath.ToSlash(filepath.Clean(name))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, errors.New("git returned an untracked path outside the worktree")
+		}
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		files = append(files, clean)
+	}
+	sort.Strings(files)
+	return files, nil
+}
+
+func untrackedWorktreeDigest(ctx context.Context, root string) (string, error) {
+	files, e := gitUntrackedFiles(ctx, root)
+	if e != nil {
+		return "", e
+	}
+	h := sha256.New()
+	for _, rel := range files {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		st, e := os.Lstat(full)
+		if e != nil {
+			if os.IsNotExist(e) {
+				continue
+			}
+			return "", fmt.Errorf("stat untracked %s: %w", rel, e)
+		}
+		if _, e := fmt.Fprintf(h, "%s\x00", rel); e != nil {
+			return "", e
+		}
+		switch {
+		case st.Mode()&os.ModeSymlink != 0:
+			target, e := os.Readlink(full)
+			if e != nil {
+				return "", fmt.Errorf("read unsupported untracked symlink %s: %w", rel, e)
+			}
+			fmt.Fprintf(h, "symlink\x00%s\x00", target)
+		case st.Mode().IsRegular():
+			f, e := os.Open(full)
+			if e != nil {
+				return "", fmt.Errorf("open untracked %s: %w", rel, e)
+			}
+			sum := sha256.New()
+			_, copyErr := io.Copy(sum, f)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return "", fmt.Errorf("hash untracked %s: %w", rel, copyErr)
+			}
+			if closeErr != nil {
+				return "", fmt.Errorf("close untracked %s: %w", rel, closeErr)
+			}
+			fmt.Fprintf(h, "file\x00%o\x00%x\x00", st.Mode().Perm(), sum.Sum(nil))
+		default:
+			fmt.Fprintf(h, "other\x00%o\x00", st.Mode())
+		}
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func trustedProfilePath(path, root string) (string, error) {
+	abs, e := filepath.Abs(path)
+	if e != nil {
+		return "", e
+	}
+	resolved, e := filepath.EvalSymlinks(abs)
+	if e != nil {
+		return "", errors.New("execution profile does not exist or cannot be resolved")
+	}
+	st, e := os.Stat(resolved)
+	if e != nil || !st.Mode().IsRegular() {
+		return "", errors.New("execution profile must be a regular file")
+	}
+	if st.Mode().Perm()&022 != 0 {
+		return "", errors.New("execution profile must not be writable by group or others")
+	}
+	rootResolved, e := filepath.EvalSymlinks(root)
+	if e != nil {
+		return "", errors.New("could not resolve worktree root")
+	}
+	rel, e := filepath.Rel(rootResolved, resolved)
+	if e != nil {
+		return "", errors.New("could not verify execution profile location")
+	}
+	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+		return "", errors.New("execution profile must live outside the validated worktree")
+	}
+	return resolved, nil
 }
 
 func findProfileFile(root, explicit, repo string) (string, error) {
 	if explicit != "" {
-		return filepath.Abs(explicit)
+		return trustedProfilePath(explicit, root)
 	}
 	if v := os.Getenv("SUKA_RUNNER_PROFILE_FILE"); v != "" {
-		return filepath.Abs(v)
+		return trustedProfilePath(v, root)
 	}
-	candidates := []string{filepath.Join(root, ".suka", "runner.json")}
+	var candidates []string
 	var dirs []string
 	if v := os.Getenv("SUKA_RUNNER_PROFILE_DIR"); v != "" {
 		dirs = append(dirs, v)
@@ -345,7 +494,7 @@ func findProfileFile(root, explicit, repo string) (string, error) {
 	}
 	for _, c := range candidates {
 		if st, e := os.Stat(c); e == nil && st.Mode().IsRegular() {
-			return c, nil
+			return trustedProfilePath(c, root)
 		}
 	}
 	return "", errors.New("no execution profile found: pass --profile-file or set SUKA_RUNNER_PROFILE_FILE")
@@ -389,14 +538,18 @@ func localGateEnv(allow []string) []string {
 	for _, n := range allow {
 		allowed[n] = true
 	}
-	essential := map[string]bool{"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "TMPDIR": true, "LANG": true, "LC_ALL": true, "TERM": true, "SHELL": true}
+	essential := map[string]bool{
+		"PATH": true, "HOME": true, "USER": true, "LOGNAME": true,
+		"TMPDIR": true, "TMP": true, "TEMP": true, "LANG": true,
+		"LC_ALL": true, "LC_CTYPE": true, "TERM": true, "SHELL": true, "TZ": true,
+	}
 	out := []string{}
 	for _, kv := range os.Environ() {
 		k, _, ok := strings.Cut(kv, "=")
 		if !ok || k == "" {
 			continue
 		}
-		if len(allowed) > 0 && !allowed[k] && !essential[k] {
+		if !allowed[k] && !essential[k] {
 			continue
 		}
 		if isSensitiveEnv(k) {
@@ -470,6 +623,18 @@ func executeGate(parent context.Context, root string, gate LocalGate, timeout ti
 	_ = f.Sync()
 	_ = f.Close()
 	if b, e := os.ReadFile(logPath); e == nil {
+		redacted, count := redactSecretMatches(b)
+		if count > 0 {
+			if e := os.WriteFile(logPath, redacted, 0600); e != nil {
+				res.Error = "log redaction failed"
+				if res.Status == "passed" {
+					res.Status = "failed"
+				}
+			} else {
+				b = redacted
+				res.LogRedactions = count
+			}
+		}
 		res.LogDigest = sha256Hex(b)
 		res.LogBytes = len(b)
 		res.LogTruncated = w.truncated
@@ -522,6 +687,7 @@ func localEnvironment() map[string]string {
 
 func receiptDigest(r LocalReceipt) string {
 	r.Digest = ""
+	r.Attestation = nil
 	b, _ := json.Marshal(r)
 	return sha256Hex(b)
 }
@@ -562,12 +728,37 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 	if !namePattern.MatchString(opts.ProfileName) {
 		return LocalReceipt{}, errors.New("invalid profile name")
 	}
+	mode := opts.Mode
+	if mode == "" {
+		mode = modeDevelopment
+	}
+	switch mode {
+	case modeDevelopment, modeGoverned:
+	case modeIndependentCI:
+		return LocalReceipt{}, errors.New("independent CI mode is not enabled: it requires qualified isolated workers, independent credentials and policies, and separate approval")
+	default:
+		return LocalReceipt{}, errors.New("unsupported validation mode")
+	}
 	wt, detectedRepo, e := inspectWorktree(ctx, opts.Workspace)
 	if e != nil {
 		return LocalReceipt{}, e
 	}
 	if opts.RequireClean && wt.Dirty {
 		return LocalReceipt{}, errors.New("worktree is dirty and --require-clean was requested")
+	}
+	if mode == modeGoverned {
+		if wt.Dirty {
+			return LocalReceipt{}, errors.New("governed mode requires a clean worktree at an exact commit")
+		}
+		if opts.ProfileDigest == "" {
+			return LocalReceipt{}, errors.New("governed mode requires --profile-digest")
+		}
+		if opts.SigningKeyFile == "" {
+			return LocalReceipt{}, errors.New("governed mode requires --signing-key-file")
+		}
+	}
+	if opts.ProfileDigest != "" && !profileDigestPattern.MatchString(opts.ProfileDigest) {
+		return LocalReceipt{}, errors.New("profile digest must be sha256:<64 hex>")
 	}
 	profilePath, e := findProfileFile(wt.Path, opts.ProfileFile, detectedRepo)
 	if e != nil {
@@ -577,6 +768,28 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 	if e != nil {
 		return LocalReceipt{}, e
 	}
+	pinned := false
+	if opts.ProfileDigest != "" {
+		if opts.ProfileDigest != profileDigest {
+			return LocalReceipt{}, errors.New("profile digest does not match the pinned approved digest")
+		}
+		pinned = true
+	}
+	if mode == modeGoverned {
+		if !pinned {
+			return LocalReceipt{}, errors.New("governed mode requires a matching pinned profile digest")
+		}
+		if repo == "" || detectedRepo == "" || !strings.EqualFold(repo, detectedRepo) {
+			return LocalReceipt{}, errors.New("governed mode requires exact repository binding")
+		}
+	}
+	var signingKey ed25519.PrivateKey
+	if opts.SigningKeyFile != "" {
+		signingKey, e = loadSigningKey(opts.SigningKeyFile, wt.Path)
+		if e != nil {
+			return LocalReceipt{}, e
+		}
+	}
 	receiptDir := opts.ReceiptDir
 	if receiptDir == "" {
 		receiptDir = defaultReceiptDir()
@@ -585,8 +798,19 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 	if e != nil {
 		return LocalReceipt{}, e
 	}
-	if e = os.MkdirAll(receiptDir, 0700); e != nil {
-		return LocalReceipt{}, e
+	if e = ensureOutsideWorktree(receiptDir, wt.Path); e != nil {
+		return LocalReceipt{}, fmt.Errorf("receipt directory %w", e)
+	}
+	if st, statErr := os.Stat(receiptDir); statErr == nil {
+		if !st.IsDir() || st.Mode().Perm()&022 != 0 {
+			return LocalReceipt{}, errors.New("receipt directory must not be writable by group or others")
+		}
+	} else if os.IsNotExist(statErr) {
+		if e = os.MkdirAll(receiptDir, 0700); e != nil {
+			return LocalReceipt{}, e
+		}
+	} else {
+		return LocalReceipt{}, statErr
 	}
 	id, e := randomHex(16)
 	if e != nil {
@@ -608,19 +832,25 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 	if agent == "" {
 		agent = "local-operator"
 	}
+	authority := "local-developer-evidence"
+	if mode == modeGoverned {
+		authority = "governed-local-evidence"
+	}
 	receipt := LocalReceipt{
 		Schema:            localReceiptSchema,
 		ReceiptID:         id,
 		CreatedAt:         time.Now().UTC(),
 		RunnerVersion:     runnerVersion,
+		Mode:              mode,
 		ExecutionMode:     "local-worktree",
-		Authority:         "local-developer-evidence",
+		Authority:         authority,
 		IndependentCI:     false,
 		Repository:        repo,
 		RepositoryMatched: detectedRepo != "" && repo != "" && strings.EqualFold(repo, detectedRepo),
 		Agent:             agent,
 		Profile:           opts.ProfileName,
 		ProfileDigest:     profileDigest,
+		ProfilePinned:     pinned,
 		Worktree:          wt,
 		Environment:       localEnvironment(),
 		Gates:             make([]GateResult, 0, len(p.Gates)),
@@ -631,6 +861,7 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 		out = io.Discard
 	}
 	fmt.Fprintf(out, "SUKA RUNNER — local worktree validation\n")
+	fmt.Fprintf(out, "Mode: %s\n", mode)
 	fmt.Fprintf(out, "Repository: %s\n", repo)
 	fmt.Fprintf(out, "Agent: %s\n", agent)
 	fmt.Fprintf(out, "Profile: %s\n", opts.ProfileName)
@@ -655,6 +886,20 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 			label = "FAIL"
 		}
 		fmt.Fprintf(out, "%s  %s (%.1fs)\n", label, res.Title, float64(res.DurationMs)/1000.0)
+	}
+	postCtx, postCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	after, _, postErr := inspectWorktree(postCtx, wt.Path)
+	postCancel()
+	integrityFailure := ""
+	switch {
+	case postErr != nil:
+		receipt.WorktreeIntegrity = "unverified"
+		integrityFailure = "worktree state could not be revalidated after execution"
+	case after.Commit != wt.Commit || after.Branch != wt.Branch || after.Dirty != wt.Dirty || after.StatusDigest != wt.StatusDigest || after.DiffDigest != wt.DiffDigest || after.WorktreeDigest != wt.WorktreeDigest:
+		receipt.WorktreeIntegrity = "changed"
+		integrityFailure = "worktree state changed during validation"
+	default:
+		receipt.WorktreeIntegrity = "unchanged"
 	}
 	for _, g := range receipt.Gates {
 		if g.Status == "passed" {
@@ -682,16 +927,35 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 		receipt.Result = "failed"
 		receipt.Failure = "validation cancelled"
 	}
+	if integrityFailure != "" {
+		receipt.Result = "failed"
+		if receipt.Failure == "" {
+			receipt.Failure = integrityFailure
+		} else {
+			receipt.Failure += "; " + integrityFailure
+		}
+	}
 	receipt.DurationMs = time.Since(started).Milliseconds()
 	receipt.Digest = receiptDigest(receipt)
+	if signingKey != nil {
+		attestation, signErr := signReceipt(receipt, signingKey)
+		if signErr != nil {
+			return receipt, signErr
+		}
+		receipt.Attestation = attestation
+	}
 	receiptPath := filepath.Join(runDir, "receipt.json")
 	if e = writeAtomic(receiptPath, receipt); e != nil {
 		return receipt, e
 	}
-	fmt.Fprintf(out, "\nResult: %d/%d passed (%s)\n", receipt.Passed, len(receipt.Gates), receipt.Result)
-	fmt.Fprintf(out, "Authority: local developer evidence — NOT independent CI acceptance\n")
+	fmt.Fprintf(out, "\nWorktree integrity: %s\n", receipt.WorktreeIntegrity)
+	fmt.Fprintf(out, "Result: %d/%d passed (%s)\n", receipt.Passed, len(receipt.Gates), receipt.Result)
+	fmt.Fprintf(out, "Authority: %s — NOT independent CI acceptance\n", receipt.Authority)
 	if receipt.Result != "passed" {
 		fmt.Fprintf(out, "Acceptance blocked: %s\n", receipt.Failure)
+	}
+	if receipt.Attestation != nil {
+		fmt.Fprintf(out, "Attestation: %s key_id=%s\n", receipt.Attestation.Alg, receipt.Attestation.KeyID)
 	}
 	fmt.Fprintf(out, "Receipt: %s\n", receiptPath)
 	fmt.Fprintf(out, "Digest: %s\n", receipt.Digest)
@@ -699,6 +963,10 @@ func validateLocal(ctx context.Context, opts ValidateOptions) (LocalReceipt, err
 }
 
 func verifyLocalReceiptFile(path string) (LocalReceipt, error) {
+	return verifyLocalReceiptFileWithPublicKey(path, nil)
+}
+
+func verifyLocalReceiptFileWithPublicKey(path string, expected ed25519.PublicKey) (LocalReceipt, error) {
 	b, e := os.ReadFile(path)
 	if e != nil {
 		return LocalReceipt{}, e
@@ -712,6 +980,13 @@ func verifyLocalReceiptFile(path string) (LocalReceipt, error) {
 	}
 	if r.IndependentCI {
 		return LocalReceipt{}, errors.New("local receipt must not claim independent CI acceptance")
+	}
+	mode := r.Mode
+	if mode == "" {
+		mode = modeDevelopment
+	}
+	if mode != modeDevelopment && mode != modeGoverned {
+		return LocalReceipt{}, errors.New("unsupported receipt mode")
 	}
 	if r.Digest == "" || r.Digest != receiptDigest(r) {
 		return LocalReceipt{}, errors.New("receipt digest mismatch")
@@ -740,8 +1015,52 @@ func verifyLocalReceiptFile(path string) (LocalReceipt, error) {
 	if r.Passed != passed || r.Passed+r.Failed != len(r.Gates) {
 		return LocalReceipt{}, errors.New("receipt gate counts are inconsistent")
 	}
-	if (r.Result == "passed") != (r.Failed == 0 && len(r.Gates) > 0) {
+	gatePassed := r.Failed == 0 && len(r.Gates) > 0
+	if (r.Result == "passed") != gatePassed && !(r.Result == "failed" && gatePassed && r.Failure != "") {
 		return LocalReceipt{}, errors.New("receipt result is inconsistent with gate outcomes")
+	}
+	if r.Result != "passed" && r.Result != "failed" {
+		return LocalReceipt{}, errors.New("receipt result is invalid")
+	}
+	switch r.WorktreeIntegrity {
+	case "", "unchanged", "changed", "unverified":
+	default:
+		return LocalReceipt{}, errors.New("receipt has invalid worktree integrity state")
+	}
+	if r.Result == "passed" && r.WorktreeIntegrity != "" && r.WorktreeIntegrity != "unchanged" {
+		return LocalReceipt{}, errors.New("receipt passes with unverified or changed worktree state")
+	}
+	if mode == modeGoverned {
+		if r.Authority != "governed-local-evidence" {
+			return LocalReceipt{}, errors.New("governed receipt has invalid authority")
+		}
+		if r.Worktree.Dirty || r.WorktreeIntegrity != "unchanged" {
+			return LocalReceipt{}, errors.New("governed receipt requires a clean, unchanged worktree")
+		}
+		if !r.RepositoryMatched || r.Repository == "" {
+			return LocalReceipt{}, errors.New("governed receipt requires repository binding")
+		}
+		if !r.ProfilePinned || !profileDigestPattern.MatchString(r.ProfileDigest) {
+			return LocalReceipt{}, errors.New("governed receipt requires a pinned profile digest")
+		}
+		if r.Worktree.Commit == "" || r.Worktree.Tree == "" || r.Worktree.StatusDigest == "" || r.Worktree.DiffDigest == "" || r.Worktree.WorktreeDigest == "" {
+			return LocalReceipt{}, errors.New("governed receipt requires complete commit and worktree binding")
+		}
+		if e := verifyReceiptAttestation(r); e != nil {
+			return LocalReceipt{}, fmt.Errorf("governed receipt attestation invalid: %w", e)
+		}
+	} else if r.Attestation != nil {
+		if e := verifyReceiptAttestation(r); e != nil {
+			return LocalReceipt{}, fmt.Errorf("receipt attestation invalid: %w", e)
+		}
+	}
+	if expected != nil {
+		if r.Attestation == nil {
+			return LocalReceipt{}, errors.New("receipt is not signed with the trusted key")
+		}
+		if e := verifyAttestationAgainstPublicKey(r, expected); e != nil {
+			return LocalReceipt{}, e
+		}
 	}
 	return r, nil
 }
@@ -754,10 +1073,13 @@ func runValidateCLI(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	workspace := fs.String("workspace", ".", "path inside the Git worktree to validate")
+	mode := fs.String("mode", modeDevelopment, "execution mode: development or governed (independent-ci is not enabled)")
 	profile := fs.String("profile", "review", "declared execution profile name")
-	profileFile := fs.String("profile-file", "", "path to the declarative profile file (default: discovery)")
+	profileFile := fs.String("profile-file", "", "path to the declarative profile file outside the worktree (default: discovery)")
+	profileDigest := fs.String("profile-digest", "", "pinned sha256 profile digest (required in governed mode)")
+	signingKeyFile := fs.String("signing-key-file", "", "Ed25519 PKCS#8 private key file outside the worktree (required in governed mode)")
 	agent := fs.String("agent", "local-operator", "agent identity recorded in the receipt")
-	receiptDir := fs.String("receipt-dir", "", "directory for receipts and gate logs (default: user state directory)")
+	receiptDir := fs.String("receipt-dir", "", "private directory outside the worktree for receipts and gate logs (default: user state directory)")
 	requireClean := fs.Bool("require-clean", false, "refuse to validate a dirty worktree")
 	if e := fs.Parse(args); e != nil {
 		return 2
@@ -769,13 +1091,16 @@ func runValidateCLI(args []string, stdout, stderr io.Writer) int {
 	ctx, cancel := signalContext()
 	defer cancel()
 	r, e := validateLocal(ctx, ValidateOptions{
-		Workspace:    *workspace,
-		ProfileName:  *profile,
-		ProfileFile:  *profileFile,
-		Agent:        *agent,
-		ReceiptDir:   *receiptDir,
-		RequireClean: *requireClean,
-		Out:          stdout,
+		Workspace:      *workspace,
+		Mode:           *mode,
+		ProfileName:    *profile,
+		ProfileFile:    *profileFile,
+		ProfileDigest:  *profileDigest,
+		SigningKeyFile: *signingKeyFile,
+		Agent:          *agent,
+		ReceiptDir:     *receiptDir,
+		RequireClean:   *requireClean,
+		Out:            stdout,
 	})
 	if e != nil {
 		fmt.Fprintf(stderr, "suka-runner validate: %v\n", e)
@@ -791,6 +1116,7 @@ func runVerifyReceiptCLI(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("verify-receipt", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	path := fs.String("receipt", "", "path to a local validation receipt")
+	publicKeyFile := fs.String("public-key-file", "", "optional trusted Ed25519 public key PEM to bind the receipt signer")
 	if e := fs.Parse(args); e != nil {
 		return 2
 	}
@@ -798,14 +1124,46 @@ func runVerifyReceiptCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "suka-runner verify-receipt: --receipt is required")
 		return 2
 	}
-	r, e := verifyLocalReceiptFile(*path)
+	var expected ed25519.PublicKey
+	if *publicKeyFile != "" {
+		var e error
+		expected, e = loadPublicKeyFile(*publicKeyFile)
+		if e != nil {
+			fmt.Fprintf(stderr, "suka-runner verify-receipt: %v\n", e)
+			return 1
+		}
+	}
+	r, e := verifyLocalReceiptFileWithPublicKey(*path, expected)
 	if e != nil {
 		fmt.Fprintf(stderr, "suka-runner verify-receipt: %v\n", e)
 		return 1
 	}
+	mode := r.Mode
+	if mode == "" {
+		mode = modeDevelopment
+	}
 	fmt.Fprintf(stdout, "receipt verified: %s\n", r.ReceiptID)
+	if r.Mode == "" {
+		fmt.Fprintf(stdout, "mode: %s (legacy receipt without mode field)\n", mode)
+	} else {
+		fmt.Fprintf(stdout, "mode: %s\n", mode)
+	}
 	fmt.Fprintf(stdout, "commit: %s dirty=%t result=%s gates=%d/%d\n", r.Worktree.Commit, r.Worktree.Dirty, r.Result, r.Passed, len(r.Gates))
 	fmt.Fprintf(stdout, "authority: %s (independent_ci=%t)\n", r.Authority, r.IndependentCI)
 	fmt.Fprintf(stdout, "digest: %s\n", r.Digest)
+	if r.Attestation != nil {
+		fmt.Fprintf(stdout, "attestation: %s key_id=%s\n", r.Attestation.Alg, r.Attestation.KeyID)
+	} else {
+		fmt.Fprintln(stdout, "attestation: none (unsigned digest is integrity-checked, not tamper-proof)")
+	}
 	return 0
+}
+
+func runWorkerCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "start" {
+		fmt.Fprintln(stderr, "suka-runner worker: only 'start' is proposed; independent CI mode is not enabled")
+		return 2
+	}
+	fmt.Fprintln(stderr, "suka-runner worker start: independent CI mode is not enabled; it requires qualified isolated compute, independently controlled credentials and policies, signed attestations and separate approval")
+	return 1
 }

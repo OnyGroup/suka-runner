@@ -201,6 +201,20 @@ func scanWorktree(ctx context.Context, workspace string) (ScanReport, error) {
 	return report, nil
 }
 
+func redactSecretMatches(data []byte) ([]byte, int) {
+	total := 0
+	for i := len(scanRules) - 1; i >= 0; i-- {
+		rule := scanRules[i]
+		matches := rule.Pattern.FindAllIndex(data, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		total += len(matches)
+		data = rule.Pattern.ReplaceAll(data, []byte("[REDACTED]"))
+	}
+	return data, total
+}
+
 func writeScanText(w io.Writer, r ScanReport) {
 	fmt.Fprintln(w, "SUKA SCAN — portable baseline security scan")
 	fmt.Fprintf(w, "Runner: %s\n", r.RunnerVersion)

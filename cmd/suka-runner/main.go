@@ -783,6 +783,12 @@ func main() {
 			os.Exit(runReportChecksCLI(os.Args[2:], os.Stdout, os.Stderr))
 		case "scan":
 			os.Exit(runScanCLI(os.Args[2:], os.Stdout, os.Stderr))
+		case "findings":
+			os.Exit(runFindingsCLI(os.Args[2:], os.Stdout, os.Stderr))
+		case "profile-digest":
+			os.Exit(runProfileDigestCLI(os.Args[2:], os.Stdout, os.Stderr))
+		case "worker":
+			os.Exit(runWorkerCLI(os.Args[2:], os.Stdout, os.Stderr))
 		}
 	}
 	if e := run(); e != nil {

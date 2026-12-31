@@ -38,10 +38,13 @@ type CheckRunPayload struct {
 }
 
 func buildCheckRunPayload(r LocalReceipt) CheckRunPayload {
-	title := "Local validation passed (developer evidence, not independent CI acceptance)"
+	title := "Governed local validation passed (not independent CI acceptance)"
 	conclusion := "success"
 	if r.Result != "passed" {
 		title = "Local validation failed (acceptance blocked)"
+		conclusion = "failure"
+	} else if r.Mode != modeGoverned || r.Worktree.Dirty || r.WorktreeIntegrity != "unchanged" {
+		title = "Local validation not reportable as success (governed clean, verified commit required)"
 		conclusion = "failure"
 	}
 	var text strings.Builder
@@ -49,9 +52,9 @@ func buildCheckRunPayload(r LocalReceipt) CheckRunPayload {
 		fmt.Fprintf(&text, "%s  %s (%s) exit=%d duration=%dms log=%s\n", strings.ToUpper(g.Status), g.Title, g.ID, g.ExitCode, g.DurationMs, g.LogDigest)
 	}
 	summary := fmt.Sprintf(
-		"Suka Runner executed the repository's approved validation gates locally in a developer worktree. "+
-			"This check is local evidence and is not independent CI acceptance.\nRepository: %s\nProfile: %s\nCommit: %s (dirty=%t)\nResult: %d/%d passed (%s)\nReceipt: %s\nReceipt digest: %s",
-		r.Repository, r.Profile, r.Worktree.Commit, r.Worktree.Dirty, r.Passed, len(r.Gates), r.Result, r.ReceiptID, r.Digest,
+		"Suka Runner executed the repository's approved validation gates locally in %s mode. "+
+			"This check is governed local evidence and is not independent CI acceptance.\nRepository: %s\nProfile: %s\nCommit: %s (dirty=%t)\nResult: %d/%d passed (%s)\nReceipt: %s\nReceipt digest: %s",
+		r.Mode, r.Repository, r.Profile, r.Worktree.Commit, r.Worktree.Dirty, r.Passed, len(r.Gates), r.Result, r.ReceiptID, r.Digest,
 	)
 	return CheckRunPayload{
 		Name:       "suka-runner/local-validation",
@@ -112,21 +115,40 @@ func parseRSAPrivateKey(data []byte) (*rsa.PrivateKey, error) {
 	return rsaKey, nil
 }
 
+var allowLoopbackReportAPIForTests bool
+
 func validateAPIURL(raw string) (string, error) {
 	u, e := url.Parse(raw)
-	if e != nil || u.Scheme == "" || u.Host == "" {
+	if e != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", errors.New("invalid GitHub API URL")
 	}
-	if u.Scheme == "https" {
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("GitHub API URL must not include a path")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if scheme == "https" {
+		if host != "api.github.com" || (u.Port() != "" && u.Port() != "443") {
+			return "", errors.New("GitHub API URL must target https://api.github.com")
+		}
+		return "https://api.github.com", nil
+	}
+	if scheme == "http" && allowLoopbackReportAPIForTests {
+		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+			return "", errors.New("GitHub API URL must target a trusted destination")
+		}
 		return strings.TrimRight(raw, "/"), nil
 	}
-	if u.Scheme == "http" {
-		host := u.Hostname()
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
-			return strings.TrimRight(raw, "/"), nil
-		}
+	return "", errors.New("GitHub API URL must use trusted HTTPS destination https://api.github.com")
+}
+
+func newReportingHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 20 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return errors.New("GitHub API redirects are not permitted")
+		},
 	}
-	return "", errors.New("GitHub API URL must use HTTPS (loopback HTTP is allowed for tests)")
 }
 
 func githubRequest(ctx context.Context, client *http.Client, method, target, bearer string, body []byte) (*http.Response, error) {
@@ -190,7 +212,7 @@ func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("report-checks", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	receiptPath := fs.String("receipt", "", "path to a verified local validation receipt")
-	repository := fs.String("repository", "", "GitHub repository owner/name (default: receipt repository)")
+	repository := fs.String("repository", "", "GitHub repository owner/name; must match the receipt repository when provided")
 	apiURL := fs.String("api-url", "https://api.github.com", "GitHub API base URL")
 	appID := fs.String("app-id", "", "GitHub App ID (execute mode only)")
 	installationID := fs.String("installation-id", "", "GitHub App installation ID (execute mode only)")
@@ -208,12 +230,34 @@ func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
 		return 1
 	}
-	repo := *repository
-	if repo == "" {
-		repo = r.Repository
+	if !r.RepositoryMatched || r.Repository == "" {
+		fmt.Fprintln(stderr, "suka-runner report-checks: receipt is not bound to a GitHub repository origin")
+		return 1
 	}
-	if repo != "" && !repoPattern.MatchString(repo) {
+	if r.Worktree.Dirty {
+		fmt.Fprintln(stderr, "suka-runner report-checks: dirty worktree receipts cannot be reported; commit and re-run validation")
+		return 1
+	}
+	if r.WorktreeIntegrity != "unchanged" {
+		fmt.Fprintln(stderr, "suka-runner report-checks: receipt must confirm unchanged worktree state after execution")
+		return 1
+	}
+	if *repository != "" && !strings.EqualFold(*repository, r.Repository) {
+		fmt.Fprintln(stderr, "suka-runner report-checks: --repository must match the receipt repository")
+		return 1
+	}
+	if r.Mode != modeGoverned {
+		fmt.Fprintln(stderr, "suka-runner report-checks: only governed-mode receipts may be reported")
+		return 1
+	}
+	repo := r.Repository
+	if !repoPattern.MatchString(repo) {
 		fmt.Fprintln(stderr, "suka-runner report-checks: invalid repository")
+		return 1
+	}
+	base, e := validateAPIURL(*apiURL)
+	if e != nil {
+		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
 		return 1
 	}
 	payload := buildCheckRunPayload(r)
@@ -227,20 +271,16 @@ func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s\n", b)
 		return 0
 	}
-	if repo == "" || !repoPattern.MatchString(repo) {
-		fmt.Fprintln(stderr, "suka-runner report-checks: --repository or a receipt repository is required")
-		return 1
-	}
 	if *appID == "" || *installationID == "" || *keyFile == "" {
 		fmt.Fprintln(stderr, "suka-runner report-checks: --app-id, --installation-id and --private-key-file are required with --execute")
 		return 1
 	}
-	base, e := validateAPIURL(*apiURL)
+	keyPath, e := trustedSecretFile(*keyFile, r.Worktree.Path, "GitHub App private key file", true)
 	if e != nil {
 		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
 		return 1
 	}
-	keyData, e := os.ReadFile(*keyFile)
+	keyData, e := os.ReadFile(keyPath)
 	if e != nil {
 		fmt.Fprintln(stderr, "suka-runner report-checks: cannot read private key file")
 		return 1
@@ -250,7 +290,7 @@ func runReportChecksCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "suka-runner report-checks: %v\n", e)
 		return 1
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := newReportingHTTPClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	token, e := mintInstallationToken(ctx, client, base, *appID, *installationID, key, time.Now())
