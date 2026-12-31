@@ -382,7 +382,7 @@ func TestChecksPayloadAndExecute(t *testing.T) {
 	repo, _ := localRepoFixture(t)
 	profilePath := writeLocalProfile(t, passingProfile())
 	dir := t.TempDir()
-	keyPath, _, _ := writeTestSigningKey(t)
+	keyPath, pubPath, _ := writeTestSigningKey(t)
 	r := validateGovernedFixture(t, repo, profilePath, dir, keyPath)
 	if r.Mode != modeGoverned || r.Attestation == nil || r.Authority != "governed-local-evidence" || !r.ProfilePinned {
 		t.Fatalf("governed receipt missing attestation or authority: %+v", r)
@@ -454,7 +454,7 @@ func TestChecksPayloadAndExecute(t *testing.T) {
 	defer srv.Close()
 	stdout.Reset()
 	stderr.Reset()
-	code := runReportChecksCLI([]string{"--receipt", receiptPath, "--execute", "--repository", "OnyGroup/yapa", "--api-url", srv.URL, "--app-id", "42", "--installation-id", "123", "--private-key-file", appKeyPath}, &stdout, &stderr)
+	code := runReportChecksCLI([]string{"--receipt", receiptPath, "--execute", "--repository", "OnyGroup/yapa", "--api-url", srv.URL, "--app-id", "42", "--installation-id", "123", "--private-key-file", appKeyPath, "--trusted-public-key-file", pubPath, "--approved-profile-digest", r.ProfileDigest}, &stdout, &stderr)
 	if code != 0 || !sawTokenRequest || !sawCheckRequest {
 		t.Fatalf("execute failed code=%d token=%t check=%t out=%s err=%s", code, sawTokenRequest, sawCheckRequest, stdout.String(), stderr.String())
 	}

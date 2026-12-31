@@ -422,3 +422,15 @@ security product.
 - Not a sandbox or isolation boundary; do not run untrusted code or place it on
   the shared Contabo application server.
 - No automatic PR merges, deployments, or production activation.
+
+### Reporting activation and failure evidence (v0.7 candidate)
+
+The binary rejects live `report-checks --execute` before reading credentials.
+The in-process mock reporting test additionally requires an externally
+provided trusted public key and approved profile digest. Dry-run is a preview
+only and does not establish independent acceptance.
+
+A signed governed failure receipt can be authenticated even if post-execution
+integrity changed or could not be verified. It remains failed and cannot be
+reported as a successful validation. Trusted-key verification establishes
+signer authenticity, not acceptance authority.

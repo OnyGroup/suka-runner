@@ -1034,8 +1034,8 @@ func verifyLocalReceiptFileWithPublicKey(path string, expected ed25519.PublicKey
 		if r.Authority != "governed-local-evidence" {
 			return LocalReceipt{}, errors.New("governed receipt has invalid authority")
 		}
-		if r.Worktree.Dirty || r.WorktreeIntegrity != "unchanged" {
-			return LocalReceipt{}, errors.New("governed receipt requires a clean, unchanged worktree")
+		if r.Worktree.Dirty || (r.Result == "passed" && r.WorktreeIntegrity != "unchanged") || r.WorktreeIntegrity == "" {
+			return LocalReceipt{}, errors.New("governed receipt requires a clean initial worktree and unchanged state for success")
 		}
 		if !r.RepositoryMatched || r.Repository == "" {
 			return LocalReceipt{}, errors.New("governed receipt requires repository binding")
