@@ -645,7 +645,8 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
-func (r *Runner) handler(token string) http.Handler {
+func (r *Runner) handler(token string) http.Handler { return r.handlerWithEvents(token, nil) }
+func (r *Runner) handlerWithEvents(token string, eventKey []byte) http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if r.workerCtx.Err() != nil {
@@ -663,6 +664,7 @@ func (r *Runner) handler(token string) http.Handler {
 			h(w, q)
 		}
 	}
+	m.HandleFunc("POST /v1/events", auth(func(w http.ResponseWriter, q *http.Request) { r.signedEvent(w, q, eventKey) }))
 	m.HandleFunc("POST /v1/jobs", auth(func(w http.ResponseWriter, q *http.Request) {
 		if r.workerCtx.Err() != nil {
 			writeJSON(w, 503, map[string]string{"error": "worker stopped"})
@@ -674,7 +676,12 @@ func (r *Runner) handler(token string) http.Handler {
 			writeJSON(w, 400, map[string]string{"error": "invalid request"})
 			return
 		}
-		j, e := r.submit(req, q.Header.Get("Idempotency-Key"))
+		key := q.Header.Get("Idempotency-Key")
+		if strings.HasPrefix(key, "event:") {
+			writeJSON(w, 400, map[string]string{"error": "reserved idempotency namespace"})
+			return
+		}
+		j, e := r.submit(req, key)
 		if e != nil {
 			writeJSON(w, 400, map[string]string{"error": "job refused"})
 			return
@@ -732,6 +739,7 @@ func run() error {
 	addr := flag.String("listen", "127.0.0.1:8090", "loopback HTTP address")
 	backend := flag.String("backend", "oci", "oci or trusted-local")
 	unsafe := flag.Bool("allow-trusted-local", false, "acknowledge local execution is NOT isolated")
+	eventKeyFile := flag.String("event-key-file", "", "optional owner-only key for local signed-event candidate; default disabled")
 	flag.Parse()
 	if !strings.HasPrefix(*addr, "127.0.0.1:") {
 		return errors.New("loopback listeners only; use an independently secured reverse proxy")
@@ -751,12 +759,19 @@ func run() error {
 	if e = strictDecode(b, &p); e != nil {
 		return e
 	}
+	var eventKey []byte
+	if *eventKeyFile != "" {
+		eventKey, e = readEventKey(*eventKeyFile)
+		if e != nil {
+			return e
+		}
+	}
 	r, e := openRunner(*data, p, *backend)
 	if e != nil {
 		return e
 	}
 	defer r.close()
-	s := &http.Server{Addr: *addr, Handler: r.handler(token), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
+	s := &http.Server{Addr: *addr, Handler: r.handlerWithEvents(token, eventKey), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
 	ctx, c := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer c()
 	go func() {
