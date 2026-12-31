@@ -1,0 +1,38 @@
+name: Suka Runner CI
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: suka-runner-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build-test:
+    name: Go tests and synthetic execution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Verify dependencies
+        run: go mod verify
+      - name: Run tests and race detector
+        run: go test -race -count=1 ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Build native controller and standalone runner
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=0 go build -trimpath -o bin/suka-runner-linux-amd64 ./cmd/suka-runner
+          CGO_ENABLED=0 go build -trimpath -o bin/suka-scale-controller ./cmd/suka-scale-controller
+      - name: Real synthetic Git checkout and HTTP execution
+        run: python3 examples/smoke.py bin/suka-runner-linux-amd64
