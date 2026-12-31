@@ -61,19 +61,21 @@ type Request struct {
 	Profile    string `json:"profile"`
 }
 type Job struct {
-	ID            string     `json:"id"`
-	Key           string     `json:"idempotency_key"`
-	Request       Request    `json:"request"`
-	PolicyDigest  string     `json:"policy_digest"`
-	RequestDigest string     `json:"request_digest"`
-	Status        string     `json:"status"`
-	Created       time.Time  `json:"created"`
-	Started       *time.Time `json:"started,omitempty"`
-	Finished      *time.Time `json:"finished,omitempty"`
-	Error         string     `json:"error,omitempty"`
-	LogDigest     string     `json:"log_digest,omitempty"`
-	LogTruncated  bool       `json:"log_truncated"`
-	Backend       string     `json:"backend"`
+	ID             string       `json:"id"`
+	Key            string       `json:"idempotency_key"`
+	Request        Request      `json:"request"`
+	PolicyDigest   string       `json:"policy_digest"`
+	RequestDigest  string       `json:"request_digest"`
+	Status         string       `json:"status"`
+	Created        time.Time    `json:"created"`
+	Started        *time.Time   `json:"started,omitempty"`
+	Finished       *time.Time   `json:"finished,omitempty"`
+	Error          string       `json:"error,omitempty"`
+	LogDigest      string       `json:"log_digest,omitempty"`
+	LogTruncated   bool         `json:"log_truncated"`
+	Backend        string       `json:"backend"`
+	Lease          *WorkerLease `json:"lease,omitempty"`
+	WorkerReported bool         `json:"worker_reported,omitempty"`
 }
 
 func now() *time.Time { t := time.Now().UTC(); return &t }
@@ -273,25 +275,37 @@ func (c *capped) Write(p []byte) (int, error) {
 }
 
 type Runner struct {
-	mu        sync.Mutex
-	root      string
-	policy    Policy
-	backend   string
-	jobs      map[string]Job
-	cancel    map[string]context.CancelFunc
-	wake      chan struct{}
-	workerCtx context.Context
-	stop      context.CancelFunc
-	done      chan struct{}
-	lock      *os.File
+	mu           sync.Mutex
+	root         string
+	policy       Policy
+	backend      string
+	jobs         map[string]Job
+	cancel       map[string]context.CancelFunc
+	wake         chan struct{}
+	workerCtx    context.Context
+	stop         context.CancelFunc
+	done         chan struct{}
+	lock         *os.File
+	workers      map[string]WorkerSession
+	workerConfig *WorkerConfig
 }
 
 func openRunner(root string, p Policy, backend string) (*Runner, error) {
-	if backend != "oci" && backend != "trusted-local" {
+	return openRunnerConfigured(root, p, backend, nil)
+}
+func openRunnerConfigured(root string, p Policy, backend string, wc *WorkerConfig) (*Runner, error) {
+	if backend != "oci" && backend != "trusted-local" && backend != "leased-fixture" {
 		return nil, errors.New("unknown backend")
 	}
-	if e := validatePolicy(p, backend == "trusted-local"); e != nil {
+	if e := validatePolicy(p, backend == "trusted-local" || backend == "leased-fixture"); e != nil {
 		return nil, e
+	}
+	if backend == "leased-fixture" {
+		if wc == nil || validateWorkerConfig(*wc, p) != nil || validateFixturePolicy(p) != nil {
+			return nil, errors.New("leased-fixture requires valid worker allowlist and local fixture repositories")
+		}
+	} else if wc != nil {
+		return nil, errors.New("worker config requires leased-fixture backend")
 	}
 	if backend == "oci" {
 		if os.Getuid() == 0 {
@@ -320,13 +334,17 @@ func openRunner(root string, p Policy, backend string) (*Runner, error) {
 		return nil, errors.New("another controller owns this data directory")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &Runner{root: root, policy: p, backend: backend, jobs: map[string]Job{}, cancel: map[string]context.CancelFunc{}, wake: make(chan struct{}, 1), workerCtx: ctx, stop: cancel, done: make(chan struct{}), lock: f}
+	r := &Runner{root: root, policy: p, backend: backend, jobs: map[string]Job{}, cancel: map[string]context.CancelFunc{}, wake: make(chan struct{}, 1), workerCtx: ctx, stop: cancel, done: make(chan struct{}), lock: f, workers: map[string]WorkerSession{}, workerConfig: wc}
 	if e = r.recover(); e != nil {
 		cancel()
 		f.Close()
 		return nil, e
 	}
-	go r.work()
+	if backend == "leased-fixture" {
+		go r.reapLeases()
+	} else {
+		go r.work()
+	}
 	r.notify()
 	return r, nil
 }
@@ -438,6 +456,13 @@ func (r *Runner) cancelJob(id string) (Job, error) {
 	}
 	if j.Status == "queued" {
 		j.Status = "cancelled"
+		j.Finished = now()
+		if e := r.persist(j); e != nil {
+			return Job{}, e
+		}
+	} else if j.Status == "running" && j.Lease != nil {
+		j.Status = "cancelled"
+		j.Error = "lease cancelled; worker cleanup must be confirmed"
 		j.Finished = now()
 		if e := r.persist(j); e != nil {
 			return Job{}, e
@@ -648,6 +673,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 func (r *Runner) handler(token string) http.Handler { return r.handlerWithEvents(token, nil) }
 func (r *Runner) handlerWithEvents(token string, eventKey []byte) http.Handler {
 	m := http.NewServeMux()
+	r.registerWorkerRoutes(m)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		if r.workerCtx.Err() != nil {
 			writeJSON(w, 503, map[string]bool{"ok": false})
@@ -737,7 +763,9 @@ func run() error {
 	policyPath := flag.String("policy", "policy.json", "operator-controlled policy")
 	data := flag.String("data", "runner-data", "private state directory")
 	addr := flag.String("listen", "127.0.0.1:8090", "loopback HTTP address")
-	backend := flag.String("backend", "oci", "oci or trusted-local")
+	backend := flag.String("backend", "oci", "oci, trusted-local or leased-fixture (local synthetic testing only)")
+	workerConfigPath := flag.String("worker-config", "", "operator worker allowlist, leased-fixture only")
+	fixtureWorkers := flag.Bool("allow-fixture-workers", false, "explicitly enable local synthetic leased workers; not a security boundary")
 	unsafe := flag.Bool("allow-trusted-local", false, "acknowledge local execution is NOT isolated")
 	eventKeyFile := flag.String("event-key-file", "", "optional owner-only key for local signed-event candidate; default disabled")
 	flag.Parse()
@@ -766,7 +794,25 @@ func run() error {
 			return e
 		}
 	}
-	r, e := openRunner(*data, p, *backend)
+	var wc *WorkerConfig
+	if *backend == "leased-fixture" {
+		if !*fixtureWorkers || *workerConfigPath == "" {
+			return errors.New("leased-fixture requires explicit --allow-fixture-workers and --worker-config")
+		}
+		config, err := loadWorkerConfig(*workerConfigPath, p)
+		if err != nil {
+			return err
+		}
+		for _, grant := range config.Workers {
+			if grant.TokenDigest == tokenDigest(token) {
+				return errors.New("controller and worker credentials must be distinct")
+			}
+		}
+		wc = &config
+	} else if *fixtureWorkers || *workerConfigPath != "" {
+		return errors.New("worker config requires leased-fixture backend")
+	}
+	r, e := openRunnerConfigured(*data, p, *backend, wc)
 	if e != nil {
 		return e
 	}
